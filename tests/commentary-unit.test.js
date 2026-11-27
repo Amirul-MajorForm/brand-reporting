@@ -26,7 +26,7 @@ test('weeks: due on the following Monday at 12:00 SGT (04:00 UTC)', () => {
   assert.equal(new Date(dueAt({ endDate: '2026-11-08' })).toISOString(), '2026-11-09T04:00:00.000Z');
 });
 
-function service(nowRef, { fail = false } = {}) {
+function service(nowRef, { fail = false, busy = false } = {}) {
   const store = createStore(join(mkdtempSync(join(tmpdir(), 'cmt-')), 'c.json'));
   const calls = [];
   const svc = createCommentary({
@@ -41,6 +41,7 @@ function service(nowRef, { fail = false } = {}) {
     },
     writer: { configured: () => true, write: async facts => { if (fail) throw new Error('boom'); return { text: `### Executive summary\n- ${facts.market}`, model: 'claude-opus-5-5' }; } },
     now: () => nowRef.t,
+    isBusy: () => busy,
     log: { log() {}, warn() {}, error() {} },
   });
   return { svc, store, calls };
@@ -75,6 +76,12 @@ test('schedule: a failed run is retried after 30 minutes', async () => {
   nowRef.t += 25 * 60 * 1000;
   assert.ok(await svc.runDue(), 'retries');
   assert.equal(store.getRun('2026-11-02').attempts, 2);
+});
+
+test('schedule: waits while the dashboard is in use', async () => {
+  const { svc, store } = service({ t: at('2026-11-09T12:05:00+08:00') }, { busy: true });
+  assert.equal(await svc.runDue(), null);
+  assert.equal(store.getRun('2026-11-02'), null, 'nothing recorded: it simply tries again next minute');
 });
 
 test('store: drafts, publish and history persist on disk', async () => {

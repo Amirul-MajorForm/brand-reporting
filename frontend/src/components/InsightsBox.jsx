@@ -47,6 +47,24 @@ function Figures({ figures, theme }) {
   );
 }
 
+// Editors only: what the Monday run did, so problems show without the logs
+function RunStatus({ data, theme }) {
+  if (!data) return null;
+  const run = data.lastRun;
+  let text = null, bad = false;
+  if (!data.configured) { text = 'Automatic Monday drafts are off: ANTHROPIC_API_KEY is not set in Railway.'; bad = true; }
+  else if (run?.status === 'failed') {
+    text = `The Monday run for this week failed${run.attempts ? ` (${run.attempts} attempt${run.attempts > 1 ? 's' : ''})` : ''}${run.error ? `: ${run.error}` : ''}. ${run.attempts >= 5 ? 'It will not retry this week; use Generate now.' : 'It retries every 30 minutes.'}`;
+    bad = true;
+  } else if (run?.status === 'done') {
+    text = `Monday run finished ${fmtStamp(run.at)}.${data.autoPublish ? ' Drafts publish automatically.' : ' Drafts wait for an editor to publish them.'}`;
+  }
+  if (!text) return null;
+  return (
+    <div style={{ fontSize: 12, color: bad ? theme.errorText : theme.textMuted, marginBottom: 12 }}>{text}</div>
+  );
+}
+
 export default function InsightsBox({ market, marketName, role, theme }) {
   const editor = role === 'editor';
   const [week, setWeek] = useState(null);
@@ -150,6 +168,7 @@ export default function InsightsBox({ market, marketName, role, theme }) {
       <div style={{ padding: '18px 20px 18px' }}>
         {notice && <div role="status" style={{ fontSize: 12.5, color: theme.textSecondary, background: theme.surfaceAlt, border: `1px solid ${theme.border}`, borderRadius: 8, padding: '8px 12px', marginBottom: 12 }}>{notice}</div>}
         {editor && data?.generateError && <div role="alert" style={{ fontSize: 12.5, color: theme.errorText, marginBottom: 12 }}>{data.generateError}</div>}
+        {editor && <RunStatus data={data} theme={theme} />}
 
         {editor && data?.generating ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: theme.textMuted, fontSize: 13, padding: '12px 0' }}>

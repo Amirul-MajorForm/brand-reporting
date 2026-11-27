@@ -10,7 +10,7 @@ import { buildMarketFacts, hasActivity } from './facts.js';
 const RETRY_EVERY_MS = 30 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 
-export function createCommentary({ store, loadData, loadFx, markets, writer, now = () => Date.now(), log = console }) {
+export function createCommentary({ store, loadData, loadFx, markets, writer, now = () => Date.now(), log = console, isBusy = () => false }) {
   let running = null;
   // Run times use the service's clock (testable, and consistent with runDue)
   const stamp = () => new Date(now()).toISOString();
@@ -64,6 +64,7 @@ export function createCommentary({ store, loadData, loadFx, markets, writer, now
     const run = store.getRun(week.startDate);
     if (run?.status === 'done') return null;
     if (run?.status === 'failed' && (run.attempts >= MAX_ATTEMPTS || t - Date.parse(run.at) < RETRY_EVERY_MS)) return null;
+    if (isBusy()) return null; // try again on the next tick, once the dashboard is quiet
     if (!writer.configured()) {
       if (!warnedNotConfigured) log.warn('[commentary] scheduled run waiting: ANTHROPIC_API_KEY is not set');
       warnedNotConfigured = true;

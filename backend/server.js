@@ -5,7 +5,7 @@ import { dirname, join } from 'path';
 import { existsSync } from 'fs';
 import { loadGoalSheet, scoreGoals, previousRange } from './goals.js';
 import {
-  PRIORITY, CPAS_MARKET, TEAM_ID, MARKETS, ACCOUNTS, ALL_ACCOUNTS, CPAS_ACCOUNTS, ACCOUNT_DIMENSIONS,
+  msSinceForeground, PRIORITY, CPAS_MARKET, TEAM_ID, MARKETS, ACCOUNTS, ALL_ACCOUNTS, CPAS_ACCOUNTS, ACCOUNT_DIMENSIONS,
   accountDimensionFor, marketOfRow, isOtherClientCampaign, detectMarket, isCommerceRow, queryTMR, normalizeRow,
   parsePlatformResult, splitByMarket, getDateRange,
 } from './tmr.js';
@@ -35,27 +35,44 @@ const CACHE_TTL = 5 * 60 * 1000; // 5 min
 function getCached(key) {
   const e = dashCache.get(key);
   if (!e) return null;
-  if (Date.now() - e.ts > (e.ttl ?? CACHE_TTL)) { dashCache.delete(key); return null; }
+  if (Date.now() - e.ts > Math.max(e.ttl ?? CACHE_TTL, e.staleTtl || 0)) { dashCache.delete(key); return null; }
   return e;
 }
 
-// Cache results for CACHE_TTL and share one in-flight fetch between callers
-async function cached(key, fetchFn, ttl = CACHE_TTL) {
+// Cache results for `ttl` and share one in-flight fetch between callers.
+// With opts.staleTtl, a result older than `ttl` (but younger than staleTtl) is
+// still returned at once while a fresh copy is fetched in the background, so a
+// visitor never waits on TMR for data the server already had.
+async function cached(key, fetchFn, ttl = CACHE_TTL, { staleTtl = 0 } = {}) {
   const hit = getCached(key);
-  if (hit?.data)    return hit.data;
+  if (hit?.data) {
+    const age = Date.now() - hit.ts;
+    if (age > (hit.ttl ?? CACHE_TTL) && !hit.refreshing) {
+      hit.refreshing = true;
+      fetchFn()
+        .then(data => dashCache.set(key, { ts: Date.now(), data, promise: null, ttl: data?.ttl ?? ttl, staleTtl }))
+        .catch(err => { hit.refreshing = false; console.warn(`[cache] background refresh of ${key} failed: ${err.message}`); });
+    }
+    return hit.data;
+  }
   if (hit?.promise) return hit.promise;
   const promise = fetchFn();
   dashCache.set(key, { ts: Date.now(), promise, data: null });
   try {
     const data = await promise;
     // A result may carry its own lifetime (e.g. previews: longer when they loaded)
-    dashCache.set(key, { ts: Date.now(), data, promise: null, ttl: data?.ttl ?? ttl });
+    dashCache.set(key, { ts: Date.now(), data, promise: null, ttl: data?.ttl ?? ttl, staleTtl });
     return data;
   } catch (err) {
     dashCache.delete(key);
     throw err;
   }
 }
+
+// Dashboard tables, goals and Commerce: fresh for 10 minutes, then served
+// instantly (and refreshed in the background) for up to 6 hours
+const TABLE_TTL = Number(process.env.TABLE_TTL_MS) || 10 * 60 * 1000;
+const TABLE_STALE = 6 * 60 * 60 * 1000;
 
 // Earliest date a client can ask for (keeps queries bounded); ranges are
 // capped at 366 days and never end in the future.
@@ -331,7 +348,7 @@ app.use('/api', (_req, res, next) => { res.set('Cache-Control', 'private, no-sto
 // without another TMR request.
 // Brand data for one date range (3 TMR requests, cached and shared by
 // /api/dashboard and /api/goals).
-function fetchBrand(dateRangeObj, ttl = CACHE_TTL, priority = PRIORITY.normal) {
+function fetchBrand(dateRangeObj, ttl = TABLE_TTL, priority = PRIORITY.normal) {
   return cached(`brand_${dateRangeObj.startDate}_${dateRangeObj.endDate}`, async () => {
     // 3 requests total — one per platform, all markets combined (queued in tmr.js)
     const ttRaw     = await makeQuery(ALL_ACCOUNTS.tiktok, TIKTOK_METRICS, dateRangeObj, { dimensions: byAccount(ALL_ACCOUNTS.tiktok), priority });
@@ -355,7 +372,7 @@ function fetchBrand(dateRangeObj, ttl = CACHE_TTL, priority = PRIORITY.normal) {
     );
 
     return { markets, dateRange: dateRangeObj };
-  }, ttl);
+  }, ttl, { staleTtl: TABLE_STALE });
 }
 
 // Campaign names served in Brand / Commerce tables, per lens + platform.
@@ -406,7 +423,7 @@ app.get('/api/dashboard', async (req, res) => {
 // (cached for an hour since that data is historical).
 const PREVIOUS_PERIOD_TTL = 60 * 60 * 1000;
 
-function fetchGoalData(sheet, range, ttl = CACHE_TTL, priority = PRIORITY.normal) {
+function fetchGoalData(sheet, range, ttl = TABLE_TTL, priority = PRIORITY.normal) {
   // Which platform/market accounts have goals
   const wanted = {};
   for (const g of sheet.goals) {
@@ -427,7 +444,7 @@ function fetchGoalData(sheet, range, ttl = CACHE_TTL, priority = PRIORITY.normal
       }])),
     ]));
     return { markets, dateRange: range };
-  }, ttl);
+  }, ttl, { staleTtl: TABLE_STALE });
 }
 
 app.get('/api/goals', async (req, res) => {
@@ -709,13 +726,19 @@ function normalizeMonth(v) {
 app.get('/api/commerce/monthly', async (req, res) => {
   try {
     if (!requireKey(res)) return;
-    const range = { startDate: COMMERCE_TREND_START, endDate: getDateRange(1).endDate };
+    res.json(await fetchCommerceMonthly());
+  } catch (err) {
+    sendError(res, 'commerce monthly', err);
+  }
+});
 
-    const result = await cached(`commerce_monthly_${range.startDate}_${range.endDate}`, async () => {
+function fetchCommerceMonthly(priority = PRIORITY.normal) {
+    const range = { startDate: COMMERCE_TREND_START, endDate: getDateRange(1).endDate };
+    return cached(`commerce_monthly_${range.startDate}_${range.endDate}`, async () => {
       const { fx } = await cached('goal_sheet', loadGoalSheet);
       // Normal priority: queued after the Commerce tables (requested first), but not
       // behind the background goal trend, so the chart appears promptly
-      const opts = { chunk: false, priority: PRIORITY.normal };
+      const opts = { chunk: false, priority };
       const sources = [
         { key: 'cpas',   accounts: CPAS_ACCOUNTS.local, metrics: ['amount_spent', 'fads_collab_action_omni_purchase', 'fads_collab_ads_value_omni_purchase'], currency: m => MARKETS[m]?.currency.meta },
         { key: 'cpas',   accounts: CPAS_ACCOUNTS.SGD,   metrics: ['amount_spent', 'fads_collab_action_omni_purchase', 'fads_collab_ads_value_omni_purchase'], currency: () => 'SGD' },
@@ -773,13 +796,8 @@ app.get('/api/commerce/monthly', async (req, res) => {
       if (missingFx.size) console.warn(`[commerce monthly] no FOREX rate for ${[...missingFx].join(', ')}: those rows are left out`);
       if (errors.length) console.warn(`[commerce monthly] ${errors.length} of ${sources.length} sources failed; chart is partial`);
       return { currency: 'SGD', months, dateRange: range, markets: out, campaignMonths, partial: errors.length > 0 };
-    }, MONTHLY_TTL);
-
-    res.json(result);
-  } catch (err) {
-    sendError(res, 'commerce monthly', err);
-  }
-});
+    }, MONTHLY_TTL, { staleTtl: 24 * 60 * 60 * 1000 });
+}
 
 // Commerce Lens: Meta CPAS accounts, fetched only when the tab is opened.
 // 2 requests: accounts billed in local currency, then accounts billed in SGD.
@@ -795,7 +813,7 @@ app.get('/api/commerce', async (req, res) => {
   }
 });
 
-function fetchCommerce(dateRangeObj, ttl = CACHE_TTL, priority = PRIORITY.normal) {
+function fetchCommerce(dateRangeObj, ttl = TABLE_TTL, priority = PRIORITY.normal) {
     return cached(`commerce_${dateRangeObj.startDate}_${dateRangeObj.endDate}`, async () => {
       const localRaw = await makeQuery(CPAS_ACCOUNTS.local, CPAS_METRICS, dateRangeObj, { dimensions: byAccount(CPAS_ACCOUNTS.local), priority });
       const sgdRaw   = await makeQuery(CPAS_ACCOUNTS.SGD, CPAS_METRICS, dateRangeObj, { dimensions: byAccount(CPAS_ACCOUNTS.SGD), priority });
@@ -820,7 +838,7 @@ function fetchCommerce(dateRangeObj, ttl = CACHE_TTL, priority = PRIORITY.normal
       );
 
       return { markets, dateRange: dateRangeObj };
-    }, ttl);
+    }, ttl, { staleTtl: TABLE_STALE });
 }
 
 // Commerce Lens "vs previous month": the same tables for the comparison range
@@ -858,11 +876,45 @@ const commentary = createCommentary({
       brand: await fetchBrand(range, PREVIOUS_PERIOD_TTL, PRIORITY.background),
       commerce: await fetchCommerce(range, PREVIOUS_PERIOD_TTL, PRIORITY.background),
     });
-    return { cur: await load(week), prev: await load(prevWeek), avg: await load(twelveWeeks) };
+    const cur = await load(week);
+    const prev = await load(prevWeek);
+    // The 12-week history is the heaviest part; without it the commentary is
+    // still written, just without the 12-week averages
+    let avg = { brand: null, commerce: null };
+    try { avg = await load(twelveWeeks); }
+    catch (err) { console.warn(`[commentary] 12-week history unavailable (${err.message}); writing without 12-week averages`); }
+    return { cur, prev, avg };
   },
   writer: { write: writeCommentary, configured: () => writerConfigured() && !!TMR_API_KEY },
+  // The Monday run (~25 TMR requests) waits until nobody has used the dashboard for 2 minutes
+  isBusy: () => msSinceForeground() < 2 * 60 * 1000,
 });
 if (process.env.COMMENTARY_ENABLED !== 'false') commentary.start();
+
+// ---------------------------------------------------------------- cache warmer
+// Keeps what a visitor sees first (Last 7 days: Brand tables, goals with trend,
+// Commerce, monthly chart) loaded, so the page rarely waits on TMR. Runs at
+// background priority every WARM_EVERY_MS: ~14 TMR requests per 20 minutes.
+const WARM_EVERY_MS = Number(process.env.WARM_EVERY_MS) || 20 * 60 * 1000;
+async function warmDefaultView() {
+  if (!TMR_API_KEY) return;
+  const range = resolveDateRange({ dateRange: '7' });
+  const bg = PRIORITY.background;
+  try {
+    await fetchBrand(range, TABLE_TTL, bg);
+    const sheet = await cached('goal_sheet', loadGoalSheet);
+    await fetchGoalData(sheet, range, TABLE_TTL, bg);
+    await fetchGoalData(sheet, previousRange(range), PREVIOUS_PERIOD_TTL, bg);
+    await fetchCommerce(range, TABLE_TTL, bg);
+    await fetchCommerceMonthly(bg);
+  } catch (err) {
+    console.warn(`[warm] ${err.message}`);
+  }
+}
+if (process.env.WARM_CACHE !== 'false') {
+  setTimeout(warmDefaultView, Number(process.env.WARM_DELAY_MS ?? 5000)).unref?.();
+  setInterval(warmDefaultView, WARM_EVERY_MS).unref?.();
+}
 
 const generating = new Map(); // "<week>|<market>" -> { startedAt, error? }
 const GENERATE_PER_DAY = 40;
@@ -898,8 +950,11 @@ app.get('/api/commentary', (req, res) => {
     });
   }
   const job = generating.get(`${week || latestWeek}|${market}`);
+  const lastRun = commentaryStore.getRun(latestWeek);
   res.json({
     weeks, latestWeek, configured: writerConfigured(), model: COMMENTARY_MODEL,
+    autoPublish: process.env.COMMENTARY_AUTO_PUBLISH === 'true',
+    lastRun: lastRun ? { status: lastRun.status, at: lastRun.at, attempts: lastRun.attempts, error: lastRun.error || null } : null,
     generating: !!job && !job.error, generateError: job?.error || null,
     entry: entry ? {
       week: entry.week, prevWeek: entry.prevWeek, figures: entry.figures,

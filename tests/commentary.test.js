@@ -62,9 +62,12 @@ test('commentary: editor generates a draft; the client cannot see it until publi
   assert.equal(done.entry.draft.source, 'claude');
   assert.ok(done.entry.figures.brand.this_week.spend > 0);
   assert.equal(done.entry.week.startDate, done.latestWeek);
+  assert.equal(done.autoPublish, false);
+  assert.ok('lastRun' in done, 'editors see the Monday run status');
 
   const clientView = await (await get(client, '/api/commentary?market=sg')).json();
   assert.equal(clientView.entry, null, 'drafts are hidden from the client');
+  assert.ok(!('lastRun' in clientView) && !('configured' in clientView), 'no run details for clients');
   assert.deepEqual(clientView.weeks, []);
 });
 

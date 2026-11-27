@@ -55,6 +55,25 @@ footnotes, "not counted" ad lists, sheet status / hidden-row warnings, FOREX
 notes and raw error messages. Errors are shown as friendly messages; details go
 to the Railway logs.
 
+## Speed
+Each TMR query takes ~10–15 s and requests go out one at a time, so a cold
+first visit needs about a minute. To avoid that:
+- **Stale-while-refresh cache:** tables, goals and Commerce stay fresh for 10
+  minutes, then are served instantly for up to 6 hours while a fresh copy loads
+  in the background.
+- **Warm default view:** every 20 minutes the server pre-loads what a visitor
+  sees first (Last 7 days: Brand, goals with trend, Commerce, monthly chart),
+  ~14 TMR requests per 20 minutes. `WARM_CACHE=false` turns it off.
+- **Background yields to visitors:** background queries (goal trend,
+  vs-previous-month, commentary, warming) start only after the dashboard has
+  been quiet for 6 s (or they have waited a minute); the Monday commentary run
+  waits for 2 quiet minutes.
+- The loading screen shows for at most 4 s; then the dashboard appears with
+  placeholders.
+
+If MajorView and this dashboard use the same TMR API key, they share TMR's
+limit of 15 requests per minute; a separate key for this service avoids that.
+
 ## Weekly commentary
 Every **Monday at 12:00 Singapore time**, the server takes last week (Mon–Sun)
 and the week before for each market, Brand and Commerce, and has Claude
@@ -71,7 +90,9 @@ Claude only writes the words, and is told to use no other numbers.
   published text; edits after publishing stay hidden until published again.
   `COMMENTARY_AUTO_PUBLISH=true` publishes scheduled drafts straight away.
 - **Missed runs:** if the service was down at 12:00 it catches up on start; a
-  failed run is retried every 30 minutes (up to 5 times).
+  failed run is retried every 30 minutes (up to 5 times). If the 12-week history
+  can't be loaded, the commentary is still written, without 12-week averages.
+  Editors see the last Monday run's result (or why it failed) in the box.
 - **Storage:** `DATA_DIR/commentary.json` with the last 20 versions per entry.
   **Attach a Railway volume** and point `DATA_DIR` at its mount path, or
   commentary is lost on every redeploy.

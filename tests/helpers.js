@@ -38,6 +38,8 @@ export async function startStack(extraEnv = {}) {
       ANTHROPIC_BASE_URL: `${fakeBase}/anthropic`,
       DATA_DIR: dataDir,
       COMMENTARY_ENABLED: 'false', // the schedule is unit-tested; tests drive generation directly
+      TMR_BACKGROUND_QUIET_MS: '0',  // no waiting for a quiet dashboard in tests
+      WARM_CACHE: 'false',
       SESSION_SECRET: 'test-session-secret-0123456789abcdef',
       ...extraEnv,
     },

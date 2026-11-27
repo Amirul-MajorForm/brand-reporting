@@ -173,14 +173,25 @@ let busy = false;
 let lastStart = 0;
 const recentStarts = [];
 
+// When a visitor last asked for something (user / normal priority). Requests
+// still go out one at a time, so background work only starts when the
+// dashboard has been quiet for BACKGROUND_QUIET_MS (or has waited a minute):
+// a long background query then rarely sits in front of what a visitor is
+// waiting for.
+const BACKGROUND_QUIET_MS = Number(process.env.TMR_BACKGROUND_QUIET_MS ?? 6000);
+const BACKGROUND_MAX_WAIT_MS = 60000; // a background job that has waited this long goes anyway
+let lastForegroundAt = 0;
+export const msSinceForeground = () => Date.now() - lastForegroundAt;
+
 export function queryTMR(apiKey, teamId, body, { priority = PRIORITY.normal, timeoutMs } = {}) {
   const bad = (body?.accounts || []).filter(a => !ALLOWED_ACCOUNTS.has(a));
   if (teamId !== TEAM_ID || !body?.accounts?.length || bad.length) {
     console.error(`[TMR] refused query outside the OATSIDE allowlist: team ${teamId}, accounts ${bad.join(',') || '(none)'}`);
     return Promise.reject(Object.assign(new Error('Query refused: account not allowed'), { status: 403 }));
   }
+  if (priority !== PRIORITY.background) lastForegroundAt = Date.now();
   return new Promise((resolve, reject) => {
-    pending.push({ priority, seq: seq++, apiKey, teamId, body, timeoutMs, resolve, reject });
+    pending.push({ priority, seq: seq++, apiKey, teamId, body, timeoutMs, resolve, reject, queuedAt: Date.now() });
     pump();
   });
 }
@@ -200,11 +211,13 @@ async function pump() {
       while (recentStarts.length && Date.now() - recentStarts[0] > 60000) recentStarts.shift();
       // Most urgent job that still fits its per-minute budget
       pending.sort((x, y) => x.priority - y.priority || x.seq - y.seq);
-      const idx = pending.findIndex(j => recentStarts.length < (LIMIT_BY_PRIORITY[j.priority] ?? TMR_MAX_PER_MIN));
+      const quiet = msSinceForeground() >= BACKGROUND_QUIET_MS;
+      const idx = pending.findIndex(j => recentStarts.length < (LIMIT_BY_PRIORITY[j.priority] ?? TMR_MAX_PER_MIN)
+        && (j.priority !== PRIORITY.background || quiet || Date.now() - j.queuedAt > BACKGROUND_MAX_WAIT_MS));
       if (idx >= 0) { job = pending.splice(idx, 1)[0]; break; }
       // Nothing fits: wait for a slot, re-checking often so a request that
       // arrives meanwhile (e.g. a chart the user just opened) is picked up at once
-      const untilFree = recentStarts[0] + 60000 - Date.now() + 50;
+      const untilFree = recentStarts.length ? recentStarts[0] + 60000 - Date.now() + 50 : 500;
       await new Promise(r => setTimeout(r, Math.max(50, Math.min(untilFree, 500))));
     }
     lastStart = Date.now();

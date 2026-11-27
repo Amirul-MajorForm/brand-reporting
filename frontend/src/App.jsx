@@ -12,9 +12,9 @@ import Login from './components/Login.jsx';
 import Splash from './components/Splash.jsx';
 import InsightsBox from './components/InsightsBox.jsx';
 
-// The loading screen stays up until the first numbers arrive, but never longer
-// than this (the tables then show their own loading placeholders)
-const SPLASH_MAX_MS = 20000;
+// The loading screen stays up until the first numbers arrive, but at most this
+// long: after that the dashboard shows with its own loading placeholders
+const SPLASH_MAX_MS = 4000;
 const SPLASH_FADE_MS = 350;
 
 const MARKET_CODES = (...sources) => Object.assign({}, ...sources.map(s => s?.markets || {}));
